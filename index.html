@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Busca Preço</title>
+
+    <!-- 📦 Biblioteca do Scanner (mesma do Coletor) -->
+    <script src="https://unpkg.com/html5-qrcode"></script>
+
+    <style>
+        body { font-family: Arial, sans-serif; margin: 10px; background-color: #f4f4f9; color: #333; }
+        h2 { text-align: center; color: #2C3E50; margin-bottom: 5px; }
+        .container { max-width: 500px; margin: 0 auto; background: white; padding: 15px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        #reader { width: 100%; margin-bottom: 15px; border-radius: 8px; overflow: hidden; background-color: #000; }
+
+        .form-group { margin-bottom: 12px; }
+        label { display: block; margin-bottom: 4px; font-weight: bold; font-size: 14px; }
+        input { width: 100%; padding: 10px; box-sizing: border-box; border: 1px solid #ccc; border-radius: 4px; font-size: 16px; }
+        .btn { width: 100%; padding: 12px; color: white; border: none; border-radius: 4px; font-size: 16px; cursor: pointer; font-weight: bold; margin-bottom: 10px; }
+        .btn-manual { background-color: #3498db; }
+
+        #statusCatalogo { text-align: center; font-size: 11px; color: #7F8C8D; margin-bottom: 8px; }
+
+        /* Cartão de resultado */
+        .card-resultado { display: none; text-align: center; padding: 20px; border-radius: 10px; margin-bottom: 15px; }
+        .card-encontrado { background-color: #d4edda; border: 2px solid #28a745; }
+        .card-nao-encontrado { background-color: #f8d7da; border: 2px solid #dc3545; }
+        .nome-produto { font-size: 18px; font-weight: bold; color: #2C3E50; margin-bottom: 12px; }
+        .linha-preco { font-size: 32px; font-weight: bold; color: #218838; margin-bottom: 8px; }
+        .linha-estoque { font-size: 16px; color: #495057; margin-bottom: 4px; }
+        .estoque-baixo { color: #dc3545; font-weight: bold; }
+        .estoque-ok { color: #218838; }
+        .estoque-consultar { color: #b8860b; font-weight: bold; }
+        .timer-limpeza { font-size: 12px; color: #7F8C8D; margin-top: 10px; }
+
+        .aguardando { text-align: center; color: #95a5a6; padding: 30px 0; font-size: 15px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>🔎 Busca Preço</h2>
+    <div id="statusCatalogo"></div>
+    <button class="btn btn-manual" id="btnAtualizar" onclick="atualizarTudo()" style="background-color: #7F8C8D; margin-bottom: 12px;">🔄 Atualizar catálogo</button>
+
+    <div id="reader"></div>
+
+    <div class="form-group">
+        <input type="text" id="codigoManual" placeholder="Ou digite o código manualmente">
+        <button class="btn btn-manual" onclick="buscarManual()">Buscar</button>
+    </div>
+
+    <div id="cardResultado" class="card-resultado">
+        <div class="nome-produto" id="resNome"></div>
+        <div class="linha-preco" id="resPreco"></div>
+        <div class="linha-estoque" id="resEstoque"></div>
+        <div class="timer-limpeza" id="resTimer"></div>
+    </div>
+
+    <div id="aguardando" class="aguardando">📷 Aponte a câmera para o código de barras</div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
+
+<script>
+    // Mesmo projeto Firebase do Coletor — reaproveita /Catalogo e /DicionarioEAN
+    const firebaseConfig = {
+        apiKey: "AIzaSyC4oY0v0YFCJca3iy3mZ7Qv8nN4osaIfoE",
+        authDomain: "coletor-estoque-ultra.firebaseapp.com",
+        databaseURL: "https://coletor-estoque-ultra-default-rtdb.firebaseio.com",
+        projectId: "coletor-estoque-ultra",
+        storageBucket: "coletor-estoque-ultra.firebasestorage.app",
+        messagingSenderId: "511487689176",
+        appId: "1:511487689176:web:a18dbbe711364f53d9b2ad"
+    };
+    firebase.initializeApp(firebaseConfig);
+    const database = firebase.database();
+    const auth = firebase.auth();
+
+    let authPronto = false;
+    auth.signInAnonymously().catch((err) => {
+        console.error("❌ Falha na autenticação anônima:", err);
+        document.getElementById('statusCatalogo').innerText = "❌ Sem conexão com o servidor.";
+    });
+    auth.onAuthStateChanged((user) => {
+        authPronto = !!user;
+        if (user) {
+            console.log("🔐 Autenticado anonimamente:", user.uid);
+            carregarCatalogoDoFirebase();
+            carregarDicionarioDoFirebase();
+        }
+    });
+
+    let catalogo = {};       // { idCrm: {nome, preco, estoque} }
+    let dicionarioEAN = JSON.parse(localStorage.getItem('dicionarioEAN')) || {};
+    let html5QrCode;
+    let timerLimpeza = null;
+
+    function carregarCatalogoDoFirebase() {
+        const statusEl = document.getElementById('statusCatalogo');
+        database.ref('Catalogo').once('value')
+            .then((snapshot) => {
+                const dados = snapshot.val();
+                if (dados) {
+                    catalogo = dados;
+                    localStorage.setItem('catalogoCache', JSON.stringify(catalogo));
+                    statusEl.innerText = `✅ Catálogo atualizado (${Object.keys(catalogo).length} produtos)`;
+                } else {
+                    usarCatalogoDoCache();
+                }
+            })
+            .catch(() => usarCatalogoDoCache());
+    }
+
+    function usarCatalogoDoCache() {
+        const statusEl = document.getElementById('statusCatalogo');
+        const cache = localStorage.getItem('catalogoCache');
+        if (cache) {
+            catalogo = JSON.parse(cache);
+            statusEl.innerText = `⚠️ Sem conexão. Usando catálogo salvo em cache (${Object.keys(catalogo).length} produtos)`;
+        } else {
+            statusEl.innerText = "❌ Sem catálogo disponível. Conecte-se à internet e recarregue.";
+        }
+    }
+
+    function carregarDicionarioDoFirebase() {
+        database.ref('DicionarioEAN').once('value')
+            .then((snapshot) => {
+                const dados = snapshot.val();
+                if (dados) {
+                    dicionarioEAN = Object.assign({}, dicionarioEAN, dados);
+                    localStorage.setItem('dicionarioEAN', JSON.stringify(dicionarioEAN));
+                }
+            })
+            .catch((err) => console.warn("⚠️ Dicionário não sincronizado, usando cache local:", err));
+    }
+
+    function atualizarTudo() {
+        const btn = document.getElementById('btnAtualizar');
+        const textoOriginal = btn.innerText;
+        btn.innerText = "🔄 Atualizando...";
+        btn.disabled = true;
+
+        if (!authPronto) {
+            document.getElementById('statusCatalogo').innerText = "⏳ Ainda conectando ao servidor, aguarde e tente de novo.";
+            btn.innerText = textoOriginal;
+            btn.disabled = false;
+            return;
+        }
+
+        Promise.all([
+            database.ref('Catalogo').once('value'),
+            database.ref('DicionarioEAN').once('value')
+        ]).then(([catSnap, dicSnap]) => {
+            const catDados = catSnap.val();
+            const dicDados = dicSnap.val();
+            if (catDados) {
+                catalogo = catDados;
+                localStorage.setItem('catalogoCache', JSON.stringify(catalogo));
+            }
+            if (dicDados) {
+                dicionarioEAN = Object.assign({}, dicionarioEAN, dicDados);
+                localStorage.setItem('dicionarioEAN', JSON.stringify(dicionarioEAN));
+            }
+            document.getElementById('statusCatalogo').innerText = `✅ Atualizado agora (${Object.keys(catalogo).length} produtos, ${Object.keys(dicionarioEAN).length} códigos vinculados)`;
+        }).catch((err) => {
+            document.getElementById('statusCatalogo').innerText = "❌ Falha ao atualizar. Verifique a internet.";
+            console.error(err);
+        }).finally(() => {
+            btn.innerText = textoOriginal;
+            btn.disabled = false;
+        });
+    }
+
+    // ---- Scanner de câmera (mesma lógica do Coletor) ----
+    function onScanSuccess(decodedText) {
+        if (navigator.vibrate) navigator.vibrate(100);
+        html5QrCode.pause(true);
+        buscarProduto(decodedText);
+    }
+
+    Html5Qrcode.getCameras().then(devices => {
+        if (devices && devices.length > 0) {
+            let cameraId = devices[0].id;
+            for (let i = 0; i < devices.length; i++) {
+                if (devices[i].label.toLowerCase().includes('back') || devices[i].label.toLowerCase().includes('traseira')) {
+                    cameraId = devices[i].id;
+                    break;
+                }
+            }
+            html5QrCode = new Html5Qrcode("reader");
+            html5QrCode.start(cameraId, { fps: 12, qrbox: { width: 260, height: 120 } }, onScanSuccess)
+                .catch(err => console.log("Erro câmera: " + err));
+        }
+    }).catch(err => console.log("Erro câmera: " + err));
+
+    function buscarManual() {
+        const campo = document.getElementById('codigoManual');
+        if (!campo.value.trim()) {
+            alert("Digite um código de barras!");
+            return;
+        }
+        buscarProduto(campo.value.trim());
+        campo.value = "";
+    }
+
+    // Resolve o código bipado/digitado até o ID CRM, usando o mesmo dicionário do Coletor
+    function buscarProduto(codigo) {
+        if (timerLimpeza) clearInterval(timerLimpeza);
+
+        let idCrm = null;
+
+        // 1. Tenta achar no dicionário de vínculos (código de barras -> produto)
+        if (dicionarioEAN[codigo] && dicionarioEAN[codigo].length > 0) {
+            idCrm = dicionarioEAN[codigo][0].idCrm; // se houver mais de um vínculo, usa o primeiro
+        }
+        // 2. Se não achou, tenta como se o próprio código digitado já fosse o ID CRM
+        else if (catalogo[codigo]) {
+            idCrm = codigo;
+        }
+
+        document.getElementById('aguardando').style.display = 'none';
+        const card = document.getElementById('cardResultado');
+
+        if (idCrm && catalogo[idCrm]) {
+            const produto = catalogo[idCrm];
+            card.className = 'card-resultado card-encontrado';
+            document.getElementById('resNome').innerText = produto.nome;
+            document.getElementById('resPreco').innerText = formatarPreco(produto.preco);
+            const estoque = produto.estoque !== undefined ? produto.estoque : '—';
+            let classeEstoque = 'estoque-ok';
+            if (estoque === 'Consultar') classeEstoque = 'estoque-consultar';
+            else if (typeof estoque === 'number' && estoque <= 0) classeEstoque = 'estoque-baixo';
+            document.getElementById('resEstoque').innerHTML = `Estoque: <span class="${classeEstoque}">${estoque}</span>`;
+        } else {
+            card.className = 'card-resultado card-nao-encontrado';
+            document.getElementById('resNome').innerText = "❌ Produto não encontrado";
+            document.getElementById('resPreco').innerText = "";
+            document.getElementById('resEstoque').innerText = `Código: ${codigo}`;
+        }
+
+        card.style.display = 'block';
+        iniciarContagemRegressiva(10);
+    }
+
+    function formatarPreco(preco) {
+        if (preco === undefined || preco === null) return "Preço não cadastrado";
+        return "R$ " + Number(preco).toFixed(2).replace('.', ',');
+    }
+
+    function iniciarContagemRegressiva(segundos) {
+        let restante = segundos;
+        const timerEl = document.getElementById('resTimer');
+        timerEl.innerText = `Limpa em ${restante}s...`;
+        timerLimpeza = setInterval(() => {
+            restante--;
+            if (restante <= 0) {
+                clearInterval(timerLimpeza);
+                limparTela();
+            } else {
+                timerEl.innerText = `Limpa em ${restante}s...`;
+            }
+        }, 1000);
+    }
+
+    function limparTela() {
+        document.getElementById('cardResultado').style.display = 'none';
+        document.getElementById('aguardando').style.display = 'block';
+        if (html5QrCode) {
+            html5QrCode.resume();
+        }
+    }
+</script>
+
+</body>
+</html>
